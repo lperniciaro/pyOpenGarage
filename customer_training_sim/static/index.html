@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Landscaping Customer Trainer</title>
+<style>
+  :root {
+    --bg: #0f1720; --panel: #17222e; --ink: #e8eef4; --muted: #9fb0c0;
+    --accent: #4caf50; --accent-2: #2f6f34; --trainee: #24384d; --customer: #2b2135;
+    --danger: #c0463c; --line: #26333f;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font: 16px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--ink); display: flex; justify-content: center;
+  }
+  main { width: 100%; max-width: 720px; padding: 24px 16px 96px; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  p.sub { color: var(--muted); margin: 0 0 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+  select, button {
+    font: inherit; border-radius: 8px; border: 1px solid var(--line);
+    padding: 9px 14px; background: var(--panel); color: var(--ink); cursor: pointer;
+  }
+  select { min-width: 220px; }
+  button.primary { background: var(--accent-2); border-color: var(--accent-2); }
+  button.primary:hover { background: var(--accent); }
+  button.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #transcript {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px; min-height: 220px; max-height: 46vh; overflow-y: auto; margin-bottom: 16px;
+  }
+  .turn { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; max-width: 88%; white-space: pre-wrap; }
+  .turn.customer { background: var(--customer); }
+  .turn.trainee { background: var(--trainee); margin-left: auto; }
+  .turn .who { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 2px; }
+  .turn.debrief { background: #1c2b1e; border: 1px solid var(--accent-2); max-width: 100%; }
+  .composer { display: flex; gap: 10px; }
+  .composer input {
+    flex: 1; font: inherit; padding: 11px 14px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  }
+  #mic.listening { background: var(--danger); border-color: var(--danger); animation: pulse 1.1s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+  .status { color: var(--muted); font-size: .85rem; min-height: 1.4em; margin-top: 8px; }
+  .toggles { display: flex; gap: 16px; align-items: center; color: var(--muted); font-size: .9rem; margin-bottom: 16px; }
+  .warn { color: #e0b44c; font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🌿 Landscaping Customer Trainer</h1>
+  <p class="sub">Practice handling a confusing or demanding customer on the phone. Talk into the mic or type. When you're done, hang up for a coaching debrief.</p>
+
+  <div class="controls">
+    <select id="persona" aria-label="Customer type"></select>
+    <button id="start" class="primary">📞 Start call</button>
+    <button id="hangup" class="danger" disabled>Hang up &amp; debrief</button>
+  </div>
+
+  <div class="toggles">
+    <label><input type="checkbox" id="voiceOut" checked /> Speak the customer's replies</label>
+  </div>
+
+  <div id="transcript" aria-live="polite"></div>
+
+  <div class="composer">
+    <input id="text" placeholder="Type your reply, or use the mic…" autocomplete="off" disabled />
+    <button id="mic" disabled title="Push to talk">🎙️</button>
+    <button id="send" disabled>Send</button>
+  </div>
+  <div class="status" id="status"></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { history: [], persona: "incoherent", inCall: false, personas: {} };
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recog = null, listening = false;
+
+function setStatus(msg, warn) {
+  const el = $("status");
+  el.textContent = msg || "";
+  el.className = "status" + (warn ? " warn" : "");
+}
+
+function addTurn(role, text) {
+  const div = document.createElement("div");
+  const cls = role === "user" ? "trainee" : role === "debrief" ? "debrief" : "customer";
+  div.className = "turn " + cls;
+  const who = role === "user" ? "You (trainee)" : role === "debrief" ? "Trainer debrief" : "Customer";
+  div.innerHTML = `<div class="who"></div><div class="body"></div>`;
+  div.querySelector(".who").textContent = who;
+  div.querySelector(".body").textContent = text;
+  $("transcript").appendChild(div);
+  $("transcript").scrollTop = $("transcript").scrollHeight;
+}
+
+function speak(text) {
+  if (!$("voiceOut").checked || !window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = 1.02;
+  window.speechSynthesis.speak(u);
+}
+
+async function loadPersonas() {
+  const res = await fetch("/api/personas");
+  const data = await res.json();
+  state.personas = data.personas;
+  const sel = $("persona");
+  sel.innerHTML = "";
+  for (const [id, p] of Object.entries(data.personas)) {
+    const opt = document.createElement("option");
+    opt.value = id; opt.textContent = p.label;
+    sel.appendChild(opt);
+  }
+  sel.value = data.default;
+}
+
+function setCallUI(on) {
+  state.inCall = on;
+  $("text").disabled = !on;
+  $("send").disabled = !on;
+  $("mic").disabled = !on || !SR;
+  $("hangup").disabled = !on;
+  $("start").disabled = on;
+  $("persona").disabled = on;
+  $("start").textContent = on ? "📞 In call…" : "📞 Start call";
+}
+
+$("start").addEventListener("click", () => {
+  state.persona = $("persona").value;
+  state.history = [];
+  $("transcript").innerHTML = "";
+  setCallUI(true);
+  const opening = state.personas[state.persona]?.opening || "Hi, I'm calling about my yard.";
+  state.history.push({ role: "assistant", content: opening });
+  addTurn("assistant", opening);
+  speak(opening);
+  setStatus("Call connected. Respond to the customer.");
+  $("text").focus();
+});
+
+async function sendTrainee(text) {
+  text = text.trim();
+  if (!text || !state.inCall) return;
+  addTurn("user", text);
+  state.history.push({ role: "user", content: text });
+  $("text").value = "";
+  setStatus("Customer is responding…");
+  $("send").disabled = true;
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ persona: state.persona, history: state.history }),
+    });
+    const data = await res.json();
+    if (data.error) { setStatus(data.error, true); return; }
+    state.history.push({ role: "assistant", content: data.reply });
+    addTurn("assistant", data.reply);
+    speak(data.reply);
+    setStatus("Your turn.");
+  } catch (e) {
+    setStatus("Network error: " + e.message, true);
+  } finally {
+    if (state.inCall) $("send").disabled = false;
+  }
+}
+
+$("send").addEventListener("click", () => sendTrainee($("text").value));
+$("text").addEventListener("keydown", (e) => { if (e.key === "Enter") sendTrainee($("text").value); });
+
+$("hangup").addEventListener("click", async () => {
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  if (recog && listening) recog.stop();
+  setCallUI(false);
+  setStatus("Generating debrief…");
+  try {
+    const res = await fetch("/api/debrief", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ history: state.history }),
+    });
+    const data = await res.json();
+    if (data.error) { setStatus(data.error, true); return; }
+    addTurn("debrief", data.debrief);
+    setStatus("Call ended. Pick a customer and start another when ready.");
+  } catch (e) {
+    setStatus("Network error: " + e.message, true);
+  }
+});
+
+// --- Voice input (push to talk) ---
+if (SR) {
+  recog = new SR();
+  recog.lang = "en-US";
+  recog.interimResults = false;
+  recog.maxAlternatives = 1;
+  recog.addEventListener("result", (e) => {
+    const said = e.results[0][0].transcript;
+    $("text").value = said;
+    sendTrainee(said);
+  });
+  recog.addEventListener("end", () => { listening = false; $("mic").classList.remove("listening"); });
+  recog.addEventListener("error", (e) => { setStatus("Mic error: " + e.error, true); });
+  $("mic").addEventListener("click", () => {
+    if (listening) { recog.stop(); return; }
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    listening = true; $("mic").classList.add("listening");
+    setStatus("Listening… click the mic again to stop.");
+    recog.start();
+  });
+} else {
+  $("mic").title = "Speech recognition not supported in this browser — type instead.";
+}
+
+loadPersonas().then(() => {
+  if (!SR) setStatus("Tip: voice input needs Chrome or Edge. You can still type.", true);
+});
+</script>
+</body>
+</html>
